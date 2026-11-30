@@ -449,6 +449,188 @@ test('reports a terminal Orca could not open', async () => {
   assert.match(answer.reason ?? '', /Could not open a terminal/)
 })
 
+// Stacks whose worktree is not an Orca workspace: Claude Code subagents' worktrees and others.
+
+const AGENT = '/work/app/.claude/worktrees/agent-a1b2'
+const SPIKE = '/work/scratch/spike'
+
+/**
+ * A devtrees that reports `worktreePath` and `branch`, with app's main checkout running and two
+ * stacks Orca does not list: an agent's worktree on a branch, and a detached checkout elsewhere.
+ */
+function withUnlisted(): FakeRunner {
+  const runner = machine()
+  for (const path of [AGENT, SPIKE]) {
+    runner.commonDirs.set(path, APP_GIT)
+    runner.files.add(path)
+  }
+  runner.running = [MAIN_PATH, AGENT, SPIKE, OTHER]
+  runner.branches = new Map([[MAIN_PATH, 'main'], [AGENT, 'worktree-agent-a1b2'], [OTHER, 'main']])
+  return runner
+}
+
+const unlistedOf = (view: StackView, repo = APP_GIT) => view.repos.find((r) => r.key === repo)?.unlisted ?? []
+
+test('matches an instance to its row by worktreePath, trimmed and resolved, else by id', async () => {
+  const runner = machine()
+  const instance = (id: string, place: Record<string, string>) => ({
+    id,
+    kind: 'worktree',
+    status: 'running',
+    services_read: 'ok',
+    namespaces: ['default'],
+    services: [{ name: 'web', status: 'Running', health: 'ready', ports: {}, tier: 'isolated', state: 'active' }],
+    ...place
+  })
+  runner.on('ls', (call) =>
+    runner.commonDirs.get(call.cwd) === APP_GIT
+      ? ok({ ls: { instances: [instance('not-derived-1', { worktreePath: ` ${PATH}/ `, branch: 'feature-x' }), instance(idOf(MAIN_PATH), {})] } })
+      : ok({ ls: { instances: [] } })
+  )
+  const w = await start(runner)
+  const view = await w.request('stack.get', {})
+  // feature-x by its path, though devtrees named its instance otherwise; main by its id.
+  assert.equal(rowAt(view, PATH).stack?.id, 'not-derived-1')
+  assert.equal(rowAt(view, PATH).stack?.status, 'up')
+  assert.equal(rowAt(view, MAIN_PATH).stack?.id, idOf(MAIN_PATH))
+  assert.equal(rowAt(view, MAIN_PATH).stack?.status, 'up')
+  assert.deepEqual(unlistedOf(view), [])
+})
+
+test('lists running stacks of worktrees Orca does not list, tagged agent or other', async () => {
+  const runner = withUnlisted()
+  const w = await start(runner)
+  const view = await w.request('stack.get', {})
+  assert.deepEqual(
+    unlistedOf(view).map((u) => ({ id: u.instanceId, name: u.name, tag: u.tag, status: u.stack.status, busy: u.busy, lastError: u.lastError })),
+    [
+      { id: idOf(AGENT), name: 'worktree-agent-a1b2', tag: 'agent', status: 'up', busy: null, lastError: null },
+      // Detached: named after its folder.
+      { id: idOf(SPIKE), name: 'spike', tag: 'other', status: 'up', busy: null, lastError: null }
+    ]
+  )
+  // Rows are unchanged: main is matched, not unlisted.
+  assert.equal(rowAt(view, MAIN_PATH).stack?.status, 'up')
+  assert.deepEqual(unlistedOf(view, OTHER_GIT), [])
+  // Plain JSON, and no paths sent to the panel.
+  assert.deepEqual(JSON.parse(JSON.stringify(view)), view)
+  assert.equal(JSON.stringify(view).includes(AGENT), false)
+  // The status bar is about the focused row only.
+  assert.equal(statusUpdates(w).at(-1)?.text, 'devtrees: down')
+})
+
+test('an unlisted stack acts in the path the worker read for it, and has no Up', async () => {
+  const runner = withUnlisted()
+  runner.on('down', (call) => {
+    runner.running = runner.running.filter((p) => p !== call.cwd)
+    return ok({ down: {} })
+  })
+  const w = await start(runner)
+  await w.request('stack.get', {})
+  const id = idOf(AGENT)
+
+  assert.deepEqual(await w.request('stack.action', { instanceId: id, action: 'up' }), {
+    started: false,
+    reason: 'This stack runs outside Orca: it has no Up here.'
+  })
+  assert.equal((await w.request('stack.action', { instanceId: id, action: 'restart-service', service: 'cache' })).started, false)
+  assert.equal((await w.request('stack.action', { instanceId: id, action: 'restart-service', service: 'web' })).started, true)
+  await until(() => runner.commands.includes('restart web --json'), 'restart web')
+  assert.equal((await w.request('stack.action', { instanceId: id, action: 'down' })).started, true)
+  await until(() => runner.commands.includes('down --json'), 'down')
+  assert.deepEqual(actionCalls(runner).map((c) => [c.args.join(' '), c.cwd, c.detached]), [
+    ['restart web --json', AGENT, true],
+    ['down --json', AGENT, true]
+  ])
+  // Once down, it is no longer listed.
+  await until(() => unlistedOf(lastPost(w)).length === 1, 'agent gone')
+  assert.deepEqual(unlistedOf(lastPost(w)).map((u) => u.name), ['spike'])
+})
+
+test('restart of an unlisted stack is down, then up with its namespaces, in its path', async () => {
+  const runner = withUnlisted()
+  const w = await start(runner)
+  await w.request('stack.get', {})
+  assert.equal((await w.request('stack.action', { instanceId: idOf(SPIKE), action: 'restart' })).started, true)
+  await until(() => runner.commands.some((c) => c.startsWith('up')), 'up')
+  assert.deepEqual(actionCalls(runner).map((c) => [c.args.join(' '), c.cwd]), [
+    ['down --json', SPIKE],
+    ['up -n default -n app --no-attach --json', SPIKE]
+  ])
+})
+
+test("an unlisted stack's terminals open in the repo's main workspace, after a cd to its path", async () => {
+  const runner = withUnlisted()
+  const w = await start(runner)
+  await w.request('stack.get', {})
+  const id = idOf(AGENT)
+  assert.deepEqual(await w.request('terminal.open', { instanceId: id, what: 'attach' }), { started: true, reason: null })
+  await w.request('terminal.open', { instanceId: id, what: 'logs', service: 'web' })
+  await w.request('terminal.open', { instanceId: idOf(SPIKE), what: 'logs' })
+  assert.deepEqual(created(runner), [
+    { path: MAIN_PATH, title: 'devtrees attach (worktree-agent-a1b2)', command: `cd ${AGENT} && devtrees attach` },
+    { path: MAIN_PATH, title: 'devtrees logs web (worktree-agent-a1b2)', command: `cd ${AGENT} && devtrees logs -f web` },
+    { path: MAIN_PATH, title: 'devtrees logs (spike)', command: `cd ${SPIKE} && devtrees logs -f --all` }
+  ])
+  // No shared terminal from an unlisted stack.
+  assert.equal((await w.request('terminal.open', { instanceId: id, what: 'attach', shared: true })).started, false)
+  assert.equal(created(runner).length, 3)
+})
+
+test('without the main checkout open, the terminal opens in another workspace of the repo', async () => {
+  const runner = withUnlisted()
+  const w = await start(runner, { workspaces: { list: [FEATURE_ROW, OTHER_ROW] } })
+  runner.running = [AGENT]
+  await w.request('stack.get', {})
+  await w.request('terminal.open', { instanceId: idOf(AGENT), what: 'attach' })
+  assert.deepEqual(created(runner).map((c) => c.path), [PATH])
+})
+
+test('refuses an unlisted stack whose worktree no longer exists', async () => {
+  const runner = withUnlisted()
+  const w = await start(runner)
+  await w.request('stack.get', {})
+  runner.files.delete(AGENT)
+  for (const answer of [
+    await w.request('stack.action', { instanceId: idOf(AGENT), action: 'down' }),
+    await w.request('terminal.open', { instanceId: idOf(AGENT), what: 'attach' })
+  ]) {
+    assert.deepEqual(answer, { started: false, reason: `Its worktree ${AGENT} no longer exists.` })
+  }
+  assert.deepEqual(actionCalls(runner), [])
+  assert.deepEqual(created(runner), [])
+})
+
+test('refuses an instanceId the worker did not list, and a request naming both or neither', async () => {
+  const runner = withUnlisted()
+  const w = await start(runner)
+  await w.request('stack.get', {})
+  const tries = [
+    [{ instanceId: 'made-up-12345678' }, /not running, or is not one this panel lists/],
+    // A row's own instance is not an unlisted stack.
+    [{ instanceId: idOf(MAIN_PATH) }, /not one this panel lists/],
+    [{ instanceId: idOf(AGENT), workspaceId: MAIN_ROW.id }, /exactly one/],
+    [{}, /exactly one/]
+  ] as const
+  for (const [target, reason] of tries) {
+    assert.match((await w.request('stack.action', { ...target, action: 'down' })).reason ?? '', reason)
+    assert.match((await w.request('terminal.open', { ...target, what: 'attach' })).reason ?? '', reason)
+  }
+  assert.deepEqual(actionCalls(runner), [])
+  assert.deepEqual(created(runner), [])
+})
+
+test('a devtrees without worktreePath lists no unlisted stack and acts on none', async () => {
+  const runner = withUnlisted()
+  runner.branches = null
+  const w = await start(runner)
+  const view = await w.request('stack.get', {})
+  assert.deepEqual(unlistedOf(view), [])
+  assert.equal(rowAt(view, MAIN_PATH).stack?.status, 'up')
+  assert.equal((await w.request('stack.action', { instanceId: idOf(AGENT), action: 'down' })).started, false)
+  assert.deepEqual(actionCalls(runner), [])
+})
+
 // Focus only highlights.
 
 test('a terminal match highlights the right one of two "main" rows', async () => {

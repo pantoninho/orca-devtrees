@@ -7,11 +7,16 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import {
   args,
   failureOf,
+  matchId,
   readLs,
   repoLabel,
   stackOf,
   statusBarOf,
   terminalCommand,
+  trimSlash,
+  unlistedName,
+  unlistedOf,
+  unlistedTag,
   worktreeIdOf,
   type LsRead,
   type Runner,
@@ -19,7 +24,7 @@ import {
 } from './devtrees'
 import { parseTerminals, refOf, resolve, type Context, type Listed, type Resolution, type TerminalRow } from './focus'
 import { nodeRunner } from './node-runner'
-import type { InstanceView, RepoView, RowView, StackAction, StackView, WorkspaceRef } from './protocol'
+import type { InstanceView, RepoView, RowView, StackAction, StackView, UnlistedView, WorkspaceRef } from './protocol'
 
 let runner: Runner = nodeRunner
 
@@ -41,7 +46,6 @@ const TERMINAL_LIST = ['terminal', 'list', '--json']
 const COMMON_DIR = ['rev-parse', '--path-format=absolute', '--git-common-dir']
 
 const isLocal = (w: Listed) => w.hostId === null || w.hostId === 'local'
-const trimSlash = (path: string) => (path.length > 1 ? path.replace(/\/+$/, '') : path)
 const firstLine = (text: string) => text.trim().split('\n')[0] ?? ''
 
 /** What one `devtrees ls` in a repo gave. */
@@ -58,7 +62,25 @@ interface Row {
   key: string
   /** The git common dir, or `key` when git does not name one. */
   repo: string
+  /** Its resolved path, matched against the `worktreePath` of each instance. */
+  real: string
   worktreeId: string
+}
+
+/** Where an action or a terminal runs: an Orca workspace, or an unlisted stack. */
+interface Target {
+  /** The directory devtrees runs in. */
+  path: string
+  /** The key of `busy` and `lastError`: `path` without a trailing slash. */
+  key: string
+  /** The git common dir: the repo to read again after the action. */
+  repo: string
+  /** The Orca workspace; null for an unlisted stack. */
+  workspace: Listed | null
+  /** The unlisted stack's instance id; null for a workspace. */
+  instanceId: string | null
+  /** What a terminal title calls it. */
+  name: string
 }
 
 /**
@@ -81,6 +103,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   let rows: { seq: number; list: Row[] } = { seq: 0, list: [] }
   let seq = 0
   const busy = new Map<string, NonNullable<RowView['busy']>>()
+  /** The repo of each running action, by its key: an unlisted stack's path is not in `commonDirs`. */
+  const actionRepos = new Map<string, string>()
+  /**
+   * The unlisted stacks the newest view showed, by instance id: the only paths an `instanceId`
+   * can act in. Rebuilt from each `ls` read, never taken from the panel.
+   */
+  let unlistedTargets = new Map<string, { path: string; repo: string; name: string }>()
   const lastError = new Map<string, NonNullable<RowView['lastError']>>()
   let lastPosted = ''
   let lastStatus = ''
@@ -195,12 +224,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       local.map(async (w): Promise<Row | null> => {
         if (!(await runner.exists(`${w.path}/devtrees.yaml`))) return null
         const key = trimSlash(w.path)
-        return {
-          ref: refOf(w),
-          key,
-          repo: repoOf(key),
-          worktreeId: worktreeIdOf(await runner.realpath(w.path), runner.sha256)
-        }
+        const real = trimSlash(await runner.realpath(w.path))
+        return { ref: refOf(w), key, repo: repoOf(key), real, worktreeId: worktreeIdOf(real, runner.sha256) }
       })
     )
     return found.filter((r): r is Row => r !== null)
@@ -215,10 +240,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { kind: 'error', message: `${failure.code}: ${failure.message}` }
     }
     const ls = readLs(result.stdout)
-    return ls === null ? { kind: 'error', message: 'devtrees printed output this plugin cannot read' } : { kind: 'ok', ls }
+    if (ls === null) return { kind: 'error', message: 'devtrees printed output this plugin cannot read' }
+    // Resolve each instance's path, as the rows' are, so a symlink does not break the match.
+    for (const place of Object.values(ls.places)) place.path = trimSlash(await runner.realpath(place.path))
+    return { kind: 'ok', ls }
   }
 
-  const repoBusy = (repo: string) => [...busy.keys()].some((key) => repoOf(key) === repo)
+  const repoBusy = (repo: string) => [...busy.keys()].some((key) => (actionRepos.get(key) ?? repoOf(key)) === repo)
 
   function rereads(reread: Reread, repo: string): boolean {
     if (!reads.has(repo) || reread === 'all') return true
@@ -232,24 +260,44 @@ export default function activate(orca: OrcaWorkerApi): void {
     for (const row of list) groups.set(row.repo, [...(groups.get(row.repo) ?? []), row])
     let kind: StackView['kind'] = 'ok'
     const repos: RepoView[] = []
+    const targets = new Map<string, { path: string; repo: string; name: string }>()
     for (const [repo, members] of groups) {
       const read = reads.get(repo)?.read ?? { kind: 'error', message: 'Not read yet.' }
       if (read.kind === 'not-installed') kind = 'not-installed'
       else if (read.kind === 'too-old' && kind === 'ok') kind = 'too-old'
+      const ls = read.kind === 'ok' ? read.ls : null
+      const ids = members.map((m) => (ls === null ? m.worktreeId : matchId(ls, m.worktreeId, m.real)))
+      const unlisted: UnlistedView[] =
+        ls === null
+          ? []
+          : unlistedOf(ls, new Set(ids)).map((u) => {
+              const name = unlistedName(u)
+              targets.set(u.id, { path: u.path, repo, name })
+              return {
+                instanceId: u.id,
+                name,
+                tag: unlistedTag(u.path),
+                stack: u.instance,
+                busy: busy.get(u.path) ?? null,
+                lastError: lastError.get(u.path) ?? null
+              }
+            })
       repos.push({
         key: repo,
         label: repoLabel(repo, members.map((m) => m.ref.project).find((p) => p !== null) ?? null),
         kind: read.kind === 'error' ? 'error' : 'ok',
         message: read.kind === 'error' ? read.message : null,
-        shared: read.kind === 'ok' ? read.ls.shared : null,
-        rows: members.map((m) => ({
+        shared: ls?.shared ?? null,
+        rows: members.map((m, i) => ({
           workspace: m.ref,
-          stack: read.kind === 'ok' ? stackOf(read.ls, m.worktreeId) : null,
+          stack: ls === null ? null : stackOf(ls, ids[i]),
           busy: busy.get(m.key) ?? null,
           lastError: lastError.get(m.key) ?? null
-        }))
+        })),
+        unlisted
       })
     }
+    unlistedTargets = targets
     repos.sort((a, b) => a.label.localeCompare(b.label) || a.key.localeCompare(b.key))
     const resolution = found.resolution
     const focusedPath = resolution.kind === 'unique' ? trimSlash(resolution.workspace.path) : null
@@ -329,10 +377,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     return false
   }
 
-  async function act(cwd: string, action: StackAction, service: string | null, stack: InstanceView | null) {
+  async function act(cwd: string, repo: string, action: StackAction, service: string | null, stack: InstanceView | null) {
     const key = trimSlash(cwd)
     lastError.delete(key)
     busy.set(key, { action, service, since: Date.now() })
+    actionRepos.set(key, repo)
     void refresh('none')
     try {
       if (action === 'up') await run(cwd, key, action, args.up())
@@ -345,7 +394,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     } finally {
       busy.delete(key)
-      await refresh({ repo: repoOf(key) })
+      actionRepos.delete(key)
+      await refresh({ repo })
     }
   }
 
@@ -360,7 +410,7 @@ export default function activate(orca: OrcaWorkerApi): void {
    * The pressed row's workspace, looked up again by its id in `workspace.list`: never the
    * focused one. A string is why it cannot be used.
    */
-  async function target(workspaceId: string): Promise<Listed | string> {
+  async function workspaceTarget(workspaceId: string): Promise<Listed | string> {
     let listed: Listed[]
     try {
       listed = await listWorkspaces()
@@ -374,39 +424,84 @@ export default function activate(orca: OrcaWorkerApi): void {
     return w
   }
 
-  orca.panels.handle('stack.action', async ({ workspaceId, action, service }) => {
-    const w = await target(workspaceId)
-    if (typeof w === 'string') return refuse(w)
+  /**
+   * Where a request acts: the workspace it names, or the unlisted stack it names, whose path
+   * comes from the worker's own last `ls` read, never from the panel. A string is why not.
+   */
+  async function target(input: { workspaceId?: string; instanceId?: string }): Promise<Target | string> {
+    const { workspaceId, instanceId } = input
+    if (workspaceId !== undefined && instanceId === undefined) {
+      const w = await workspaceTarget(workspaceId)
+      if (typeof w === 'string') return w
+      const key = trimSlash(w.path)
+      return { path: w.path, key, repo: repoOf(key), workspace: w, instanceId: null, name: w.name }
+    }
+    if (instanceId === undefined || workspaceId !== undefined) return 'Name exactly one of a workspace and an instance.'
+    const known = unlistedTargets.get(instanceId)
+    if (known === undefined) return 'That stack is not running, or is not one this panel lists.'
+    if (!(await runner.exists(known.path))) return `Its worktree ${known.path} no longer exists.`
+    return { path: known.path, key: known.path, repo: known.repo, workspace: null, instanceId, name: known.name }
+  }
+
+  orca.panels.handle('stack.action', async ({ workspaceId, instanceId, action, service }) => {
+    const t = await target({ workspaceId, instanceId })
+    if (typeof t === 'string') return refuse(t)
+    if (t.instanceId !== null && action === 'up') return refuse('This stack runs outside Orca: it has no Up here.')
     let stack: InstanceView | null = null
     if (action === 'restart' || action === 'restart-service') {
       // Read the stack now: restart needs its namespaces, and a service must be one it runs.
-      const read = await readRepo(await executable(), w.path)
+      const read = await readRepo(await executable(), t.path)
       if (read.kind === 'error') return refuse(read.message)
       if (read.kind !== 'ok') return refuse(read.kind === 'too-old' ? 'devtrees is too old. Upgrade it.' : 'devtrees was not found.')
-      stack = stackOf(read.ls, worktreeIdOf(await runner.realpath(w.path), runner.sha256))
+      const real = trimSlash(await runner.realpath(t.path))
+      stack = stackOf(read.ls, t.instanceId ?? matchId(read.ls, worktreeIdOf(real, runner.sha256), real))
       if (action === 'restart-service' && !stack.services.some((s) => s.name === service && s.tier === 'isolated')) {
         return refuse(`No isolated service named ${service ?? ''}.`)
       }
     }
-    if (busy.has(trimSlash(w.path))) return refuse('Another action is still running in this worktree.')
+    if (busy.has(t.key)) return refuse('Another action is still running in this worktree.')
     // Answer now: `up` can take minutes, longer than a panel request may wait.
-    void act(w.path, action, service ?? null, stack)
+    void act(t.path, t.repo, action, service ?? null, stack)
     return { started: true, reason: null }
   })
 
-  // Opens a terminal in the pressed row's workspace: the TUI, or a log stream that follows.
-  orca.panels.handle('terminal.open', async ({ workspaceId, what, service, shared }) => {
-    const w = await target(workspaceId)
-    if (typeof w === 'string') return refuse(w)
+  /**
+   * The Orca workspace an unlisted stack's terminal opens in: its repo's main checkout when it
+   * is open in Orca, else the first local workspace of the repo. Orca's `--worktree path:`
+   * selects Orca workspaces only, so the stack's own path cannot hold a terminal.
+   */
+  async function hostOf(repo: string): Promise<Listed | string> {
+    let listed: Listed[]
+    try {
+      listed = await listWorkspaces()
+    } catch (error) {
+      return `Could not list workspaces: ${(error as Error).message}`
+    }
+    const local = listed.filter(isLocal)
+    await indexRepos(local)
+    const same = local.filter((w) => commonDirs.get(trimSlash(w.path)) === repo)
+    const main = repo.endsWith('/.git') ? repo.slice(0, -'/.git'.length) : null
+    return same.find((w) => trimSlash(w.path) === main) ?? same[0] ?? 'No Orca workspace of this repo is open to hold the terminal.'
+  }
+
+  // Opens a terminal for the pressed line: the TUI, or a log stream that follows.
+  orca.panels.handle('terminal.open', async ({ workspaceId, instanceId, what, service, shared }) => {
+    const t = await target({ workspaceId, instanceId })
+    if (typeof t === 'string') return refuse(t)
     if (service !== undefined && (what !== 'logs' || service === '')) return refuse('Only logs take a service.')
     const isShared = shared === true
-    const where = isShared ? repoLabel(repoOf(trimSlash(w.path)), refOf(w).project) : w.name
-    const { command, title } = terminalCommand(await executable(), what, { service: service ?? null, shared: isShared, where })
+    if (isShared && t.workspace === null) return refuse('Open the shared instance from a worktree of its repo.')
+    const host = t.workspace ?? (await hostOf(t.repo))
+    if (typeof host === 'string') return refuse(host)
+    const where = isShared ? repoLabel(t.repo, refOf(host).project) : t.name
+    // An unlisted stack's terminal lives in another workspace: it moves to the stack's path first.
+    const cd = t.workspace === null ? t.path : undefined
+    const { command, title } = terminalCommand(await executable(), what, { service: service ?? null, shared: isShared, where, cd })
     try {
-      if (!(await createVisibleTerminal(w.path, title, command))) {
+      if (!(await createVisibleTerminal(host.path, title, command))) {
         // `terminal.create` opens a background terminal with no tab, so it is only the fallback.
         orca.log('opened the terminal with the host terminal.create fallback; it may have no tab')
-        await orca.host.call('terminal.create', { workspaceId: w.id, title, command })
+        await orca.host.call('terminal.create', { workspaceId: host.id, title, command })
       }
     } catch (error) {
       return refuse(`Could not open a terminal: ${(error as Error).message}`)

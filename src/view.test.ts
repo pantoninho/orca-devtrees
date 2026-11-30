@@ -50,7 +50,7 @@ const row = (id: string, stack: InstanceView | null, change: Partial<RowView> = 
   lastError: null,
   ...change
 })
-const repo = (key: string, rows: RowView[], shared: InstanceView | null = null): RepoView => ({ key, label: key, kind: 'ok', message: null, rows, shared })
+const repo = (key: string, rows: RowView[], shared: InstanceView | null = null): RepoView => ({ key, label: key, kind: 'ok', message: null, rows, shared, unlisted: [] })
 const stackView = (repos: RepoView[], focusedId: string | null): StackView => ({ kind: 'ok', repos, focusedId, focusUnknown: false, executable: 'devtrees' })
 
 test('layout: focused apart, running listed with running shared instances, idle stopped folded', () => {
@@ -71,6 +71,17 @@ test('layout: focused apart, running listed with running shared instances, idle 
   assert.equal(layoutOf({ ...stackView([a], 'a1'), focusUnknown: true }).focused, null)
   assert.equal(rowDot(row('x', null)), 'danger')
   assert.equal(rowDot(a.rows[2]), 'warning')
+})
+
+test('layout: unlisted stacks follow their repo rows, before its shared instance, focused or not', () => {
+  const item = { instanceId: 'agent-1', name: 'wt-agent-1', tag: 'agent' as const, stack: instance('up'), busy: null, lastError: null }
+  const a = { ...repo('a', [row('a1', instance('up')), row('a2', instance('down'))], instance('up')), unlisted: [item] }
+  const ids = (l: ReturnType<typeof layoutOf>) =>
+    l.running.map((e) => (e.kind === 'row' ? e.row.workspace.id : e.kind === 'unlisted' ? e.item.instanceId : `shared:${e.repo.key}`))
+  assert.deepEqual(ids(layoutOf(stackView([a], null))), ['a1', 'agent-1', 'shared:a'])
+  // Focus on its repo leaves it listed.
+  assert.deepEqual(ids(layoutOf(stackView([a], 'a1'))), ['agent-1'])
+  assert.equal(rowDot({ ...item, busy: { action: 'down', service: null, since: 0 } }), 'warning')
 })
 
 test('service lines: own isolated ones, then shared from the running shared instance', () => {

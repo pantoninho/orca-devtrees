@@ -138,19 +138,74 @@ function instanceOf(raw: Record<string, unknown>): InstanceView {
 export interface LsRead {
   worktrees: Record<string, InstanceView>
   shared: InstanceView | null
+  /**
+   * Where each worktree instance runs, by worktree id, for a devtrees that says so (after
+   * devtrees#288). Without it, instances are matched by id only and unlisted ones are skipped.
+   */
+  places: Record<string, Place>
+}
+
+/** A worktree instance's checkout: its absolute path and branch (null when detached). */
+export interface Place {
+  path: string
+  branch: string | null
 }
 
 export function readLs(stdout: string): LsRead | null {
   const ls = parseJson(stdout)?.ls
   if (!isRecord(ls) || !Array.isArray(ls.instances)) return null
   const worktrees: Record<string, InstanceView> = {}
+  const places: Record<string, Place> = {}
   let shared: InstanceView | null = null
   for (const raw of ls.instances.filter(isRecord)) {
     if (raw.kind === 'shared') shared ??= instanceOf(raw)
-    else if (raw.kind === 'worktree' && typeof raw.id === 'string') worktrees[raw.id] = instanceOf(raw)
+    else if (raw.kind === 'worktree' && typeof raw.id === 'string') {
+      worktrees[raw.id] = instanceOf(raw)
+      const path = typeof raw.worktreePath === 'string' ? raw.worktreePath.trim() : ''
+      if (path.startsWith('/')) places[raw.id] = { path: trimSlash(path), branch: typeof raw.branch === 'string' && raw.branch !== '' ? raw.branch : null }
+    }
   }
-  return { worktrees, shared }
+  return { worktrees, shared, places }
 }
+
+/** A path without trailing slashes (`/` stays `/`). */
+export const trimSlash = (path: string): string => (path.length > 1 ? path.replace(/\/+$/, '') || '/' : path)
+
+/**
+ * The id of the instance a worktree runs: the one whose `worktreePath` is the worktree's path
+ * (both trimmed and resolved by the caller), else the one with the worktree id devtrees derives
+ * from it. The id match covers a devtrees without `worktreePath`.
+ */
+export function matchId(ls: LsRead, worktreeId: string, path: string): string {
+  const wanted = trimSlash(path.trim())
+  const byPath = Object.keys(ls.places).find((id) => ls.places[id].path === wanted)
+  return byPath ?? worktreeId
+}
+
+/** A running instance no Orca workspace matched: an agent's worktree, or any other checkout. */
+export interface Unlisted {
+  id: string
+  path: string
+  branch: string | null
+  instance: InstanceView
+}
+
+/**
+ * The instances that run (up, partial or unknown) whose id is not in `matched`. Only instances
+ * with a `worktreePath`: without it there is no path to act in.
+ */
+export function unlistedOf(ls: LsRead, matched: Set<string>): Unlisted[] {
+  return Object.keys(ls.places)
+    .filter((id) => !matched.has(id) && ls.worktrees[id] !== undefined && ls.worktrees[id].status !== 'down')
+    .map((id) => ({ id, path: ls.places[id].path, branch: ls.places[id].branch, instance: ls.worktrees[id] }))
+}
+
+/** `agent` for a Claude Code subagent worktree (`<repo>/.claude/worktrees/...`), else `other`. */
+export const unlistedTag = (path: string): 'agent' | 'other' => (path.includes('/.claude/worktrees/') ? 'agent' : 'other')
+
+/** What an unlisted stack is called: its branch, else its worktree's folder name. */
+export const unlistedName = (u: { path: string; branch: string | null }): string =>
+  u.branch ?? (u.path.split('/').filter(Boolean).pop() ?? u.path)
 
 /**
  * A repo's label: Orca's project name when it sends one (1.4.256 and newer), else the main
@@ -190,19 +245,22 @@ export function shellQuote(word: string): string {
 
 /**
  * The command and title of a terminal that attaches to an instance or follows its logs, such
- * as `devtrees logs -f web` titled `devtrees logs web (feature-x)`.
+ * as `devtrees logs -f web` titled `devtrees logs web (feature-x)`. With `cd`, the command first
+ * moves there: for a stack whose worktree is not an Orca workspace, so its terminal opens in
+ * another workspace of the repo.
  */
 export function terminalCommand(
   executable: string,
   what: TerminalKind,
-  options: { service: string | null; shared: boolean; where: string }
+  options: { service: string | null; shared: boolean; where: string; cd?: string }
 ): { command: string; title: string } {
   const shared = options.shared ? ['--shared'] : []
   const words =
     what === 'attach'
       ? ['attach', ...shared]
       : ['logs', '-f', ...shared, ...(options.service === null ? ['--all'] : [options.service])]
-  const command = [executable, ...words].map(shellQuote).join(' ')
+  const run = [executable, ...words].map(shellQuote).join(' ')
+  const command = options.cd === undefined ? run : `cd ${shellQuote(options.cd)} && ${run}`
   const shown = words.filter((w) => w !== '-f' && w !== '--all')
   return { command, title: `devtrees ${shown.join(' ')} (${options.where})` }
 }

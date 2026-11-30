@@ -1,7 +1,7 @@
 // `orca plugin check` renders the panel once per scenario. `requests` stands in for the worker,
 // whose devtrees CLI is not available to check.
 import { defineCheck } from 'orca/testing'
-import type { InstanceView, RepoView, RowView, ServiceView, StackView } from './protocol'
+import type { InstanceView, RepoView, RowView, ServiceView, StackView, UnlistedView } from './protocol'
 
 const svc = (name: string, ports: [string, number][], change: Partial<ServiceView> = {}): ServiceView => ({
   name,
@@ -71,7 +71,8 @@ const fixture: RepoView = {
   kind: 'ok',
   message: null,
   shared: fixtureShared,
-  rows: [FIXTURE_MAIN, FIXTURE_DOCS]
+  rows: [FIXTURE_MAIN, FIXTURE_DOCS],
+  unlisted: []
 }
 const demo: RepoView = {
   key: '/work/demo-app/.git',
@@ -79,7 +80,8 @@ const demo: RepoView = {
   kind: 'ok',
   message: null,
   shared: demoShared,
-  rows: [FEAT_X, FIX_Y, ...STOPPED]
+  rows: [FEAT_X, FIX_Y, ...STOPPED],
+  unlisted: []
 }
 
 /** devtrees-fixture's main is focused and up; demo-app runs two worktrees and its shared instance; six are stopped. */
@@ -134,11 +136,51 @@ const longRepo: RepoView = {
   kind: 'ok',
   message: null,
   shared: longShared,
-  rows: [LONG_FOCUSED, LONG_OTHER, rowOf(22, 'stale-spike', '/work/northwind-wt/stale-spike', stopped('stale-spike-1a2b3c4f'), LONG_REPO)]
+  rows: [LONG_FOCUSED, LONG_OTHER, rowOf(22, 'stale-spike', '/work/northwind-wt/stale-spike', stopped('stale-spike-1a2b3c4f'), LONG_REPO)],
+  unlisted: []
 }
 const long: StackView = { ...many, repos: [longRepo, demo], focusedId: LONG_FOCUSED.workspace.id }
 
+/** Stacks whose worktree is not an Orca workspace: an agent's in demo-app, and a stray checkout. */
+const AGENT: UnlistedView = {
+  instanceId: 'agent-7c1d2e3f-9a8b7c6d',
+  name: 'worktree-agent-7c1d2e3f',
+  tag: 'agent',
+  stack: running('agent-7c1d2e3f-9a8b7c6d', 44230),
+  busy: null,
+  lastError: null
+}
+const SPIKE: UnlistedView = {
+  instanceId: 'spike-5e6f7a8b',
+  name: 'spike',
+  tag: 'other',
+  stack: running('spike-5e6f7a8b', 44330, true),
+  busy: null,
+  lastError: null
+}
+const withUnlisted: StackView = { ...many, repos: [fixture, { ...demo, unlisted: [AGENT, SPIKE] }] }
+
 export default defineCheck({
+  /** Unlisted stacks in the running list: `agent` and `other` tags, a dot per service. */
+  unlisted: { requests: answer(withUnlisted) },
+  /** The same with nothing focused: unlisted stacks among the other lines. */
+  unlistedNoFocus: { requests: answer({ ...withUnlisted, focusedId: null }) },
+  /** An unlisted stack stopping, and one whose down failed. */
+  unlistedBusy: {
+    requests: answer({
+      ...many,
+      repos: [
+        fixture,
+        {
+          ...demo,
+          unlisted: [
+            { ...AGENT, busy: { action: 'down', service: null, since: 0 } },
+            { ...SPIKE, lastError: { action: 'down', code: 'DOWN_TIMEOUT', message: 'process-compose did not stop in 30s.', at: 0 } }
+          ]
+        }
+      ]
+    })
+  },
   /** The focused worktree runs: title, actions, its services and the shared cache; below, running others and a shared instance. */
   focusedRunning: { requests: answer(many) },
   /** The focused worktree is stopped: its services greyed, borrowed from a sibling; only Up stands out. */

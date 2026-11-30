@@ -5,9 +5,10 @@
 // Three parts, top to bottom:
 // - the focused worktree, always open: `<repo> · <branch>`, its actions, and one line per service
 //   (its own, then the repo's shared ones);
-// - a flat list of the other stacks that run, `<repo> · <name>` and a dot per service, plus each
-//   running shared instance as `<repo> · shared`. A line opens in place to show the same actions
-//   and services;
+// - a flat list of the other stacks that run, `<repo> · <name>` and a dot per service, then the
+//   stacks that run in worktrees Orca does not list (a Claude Code subagent's: tagged `agent`,
+//   else `other`), plus each running shared instance as `<repo> · shared`. A line opens in place
+//   to show the same actions and services;
 // - every other stopped worktree, folded into one muted "N stopped" line.
 // Stopped stacks are muted everywhere: grey text, hollow dots, no bold.
 import {
@@ -32,7 +33,7 @@ import {
   type PanelContext
 } from 'orca'
 import { MIN_DEVTREES_VERSION } from './devtrees'
-import type { InstanceView, RepoView, RowView, StackAction, StackView, TerminalKind } from './protocol'
+import type { InstanceView, RepoView, RowView, StackAction, StackView, TerminalKind, UnlistedView } from './protocol'
 import {
   instanceDot,
   layoutOf,
@@ -52,7 +53,7 @@ const view = atom<StackView | null>(null)
 /** Why the last press did not start, or why the worker failed to answer. */
 const notice = atom<string | null>(null)
 /**
- * Lines the person opened, by workspace id, `shared:<repo key>` or `stopped`. Keyed, so it
+ * Lines the person opened, by workspace id, `instance:<id>`, `shared:<repo key>` or `stopped`. Keyed, so it
  * survives a hot reload. Every line starts closed; the focused worktree is always open.
  */
 const expanded = atom<Record<string, boolean>>('expanded', {})
@@ -66,9 +67,12 @@ async function load(refresh = false): Promise<void> {
   }
 }
 
-async function start(workspaceId: string, action: StackAction, service?: string): Promise<void> {
+/** What a button acts on: an Orca workspace, or an unlisted stack by its instance id. */
+type Target = { workspaceId: string } | { instanceId: string }
+
+async function start(target: Target, action: StackAction, service?: string): Promise<void> {
   try {
-    const input = service ? { workspaceId, action, service } : { workspaceId, action }
+    const input = service ? { ...target, action, service } : { ...target, action }
     const answer = await plugin.request('stack.action', input)
     set(notice, answer.started ? null : answer.reason)
   } catch (error) {
@@ -76,9 +80,9 @@ async function start(workspaceId: string, action: StackAction, service?: string)
   }
 }
 
-async function openTerminal(workspaceId: string, what: TerminalKind, options: { service?: string; shared?: boolean } = {}) {
+async function openTerminal(target: Target, what: TerminalKind, options: { service?: string; shared?: boolean } = {}) {
   try {
-    const answer = await plugin.request('terminal.open', { workspaceId, what, ...options })
+    const answer = await plugin.request('terminal.open', { ...target, what, ...options })
     set(notice, answer.started ? null : answer.reason)
   } catch (error) {
     set(notice, (error as Error).message)
@@ -157,9 +161,9 @@ function title(repo: string, name: string, options: { stopped: boolean; strong?:
 
 /** Where a service's buttons run, and whether it belongs to the shared instance. */
 interface Owner {
-  /** The workspace the commands run in: the row's own, or for the shared instance one row of its repo. */
-  workspaceId: string
-  /** Prefix of the buttons' keys: the row's workspace id; `shared:<repo key>` for shared services. */
+  /** Where the commands run: the row's workspace, an unlisted stack, or for the shared instance one row of its repo. */
+  target: Target
+  /** Prefix of the buttons' keys: the line's key; `shared:<repo key>` for shared services. */
   key: string
   repoKey: string
 }
@@ -173,7 +177,7 @@ function serviceLine({ service, shared, placeholder }: ServiceLine, owner: Owner
   const key = shared ? `shared:${owner.repoKey}` : owner.key
   const stopped = placeholder || service.state !== 'active'
   const labels = portLabels(service.ports)
-  const workspaceId = owner.workspaceId
+  const target = owner.target
   return (
     <Stack gap="none" key={`service:${key}:${service.name}`}>
       <Box direction="row" align="center" gap="xs" key="head">
@@ -204,7 +208,7 @@ function serviceLine({ service, shared, placeholder }: ServiceLine, owner: Owner
               variant="ghost"
               size="xs"
               disabled={disabled || placeholder}
-              onPress={() => start(workspaceId, 'restart-service', service.name)}
+              onPress={() => start(target, 'restart-service', service.name)}
             />
           ) : null}
           <IconButton
@@ -215,7 +219,7 @@ function serviceLine({ service, shared, placeholder }: ServiceLine, owner: Owner
             variant="ghost"
             size="xs"
             disabled={placeholder}
-            onPress={() => openTerminal(workspaceId, 'logs', { service: service.name, shared })}
+            onPress={() => openTerminal(target, 'logs', { service: service.name, shared })}
           />
           <IconButton
             key={`attach:${key}:${service.name}`}
@@ -225,7 +229,7 @@ function serviceLine({ service, shared, placeholder }: ServiceLine, owner: Owner
             variant="ghost"
             size="xs"
             disabled={placeholder}
-            onPress={() => openTerminal(workspaceId, 'attach', { shared })}
+            onPress={() => openTerminal(target, 'attach', { shared })}
           />
         </Box>
       </Box>
@@ -261,52 +265,73 @@ function services(lines: ServiceLine[], owner: Owner, showTag: boolean, disabled
   )
 }
 
-/** Up, Down and Restart, then the logs of every service and Attach. Up is the one left when stopped. */
-function actions(row: RowView) {
-  const id = row.workspace.id
-  const busy = row.busy !== null
-  const down = row.stack?.status === 'down'
-  const unreadable = row.stack === null
+/**
+ * Up, Down and Restart, then the logs of every service and Attach. Up is the one left when
+ * stopped. An unlisted stack has no Up: it runs, or it is not listed.
+ */
+function actions(key: string, target: Target, line: Pick<RowView, 'stack' | 'busy'>, withUp: boolean) {
+  const busy = line.busy !== null
+  const down = line.stack?.status === 'down'
+  const unreadable = line.stack === null
   return (
-    <Row gap="none" align="center" key={`actions:${id}`}>
-      <Button key={`up:${id}`} icon="play" size="xs" variant="ghost" tone={down ? 'accent' : undefined} disabled={busy} onPress={() => start(id, 'up')}>
-        Up
-      </Button>
-      <Button key={`down:${id}`} icon="stop" size="xs" variant="ghost" disabled={busy || down} onPress={() => start(id, 'down')}>
+    <Row gap="none" align="center" key={`actions:${key}`}>
+      {withUp ? (
+        <Button key={`up:${key}`} icon="play" size="xs" variant="ghost" tone={down ? 'accent' : undefined} disabled={busy} onPress={() => start(target, 'up')}>
+          Up
+        </Button>
+      ) : null}
+      <Button key={`down:${key}`} icon="stop" size="xs" variant="ghost" disabled={busy || down} onPress={() => start(target, 'down')}>
         Down
       </Button>
       <IconButton
-        key={`restart:${id}`}
+        key={`restart:${key}`}
         icon="refresh"
         label="Restart"
         tooltip="Restart the stack"
         size="xs"
         variant="ghost"
         disabled={busy || down}
-        onPress={() => start(id, 'restart')}
+        onPress={() => start(target, 'restart')}
       />
       <IconButton
-        key={`logs:${id}`}
+        key={`logs:${key}`}
         icon="file-text"
         label="Logs all"
         tooltip="Follow the logs of every service"
         size="xs"
         variant="ghost"
         disabled={unreadable || down}
-        onPress={() => openTerminal(id, 'logs')}
+        onPress={() => openTerminal(target, 'logs')}
       />
       <IconButton
-        key={`attach:${id}`}
+        key={`attach:${key}`}
         icon="terminal"
         label="Attach"
         tooltip="Open the process-compose TUI"
         size="xs"
         variant="ghost"
         disabled={unreadable || down}
-        onPress={() => openTerminal(id, 'attach')}
+        onPress={() => openTerminal(target, 'attach')}
       />
     </Row>
   )
+}
+
+/** The running action and the last failure of a line. */
+function progress(key: string, line: Pick<RowView, 'busy' | 'lastError'>) {
+  return [
+    line.busy === null ? null : (
+      <Text size="xs" tone="accent" key={`busy:${key}`}>
+        {BUSY_TEXT[line.busy.action]}
+        {line.busy.service === null ? '' : ` ${line.busy.service}`}, since <RelativeTime at={line.busy.since} />
+      </Text>
+    ),
+    line.lastError === null ? null : (
+      <Callout tone="danger" title={`${line.lastError.action} failed: ${line.lastError.code}`} key={`error:${key}`}>
+        <Text size="xs">{line.lastError.message}</Text>
+      </Callout>
+    )
+  ]
 }
 
 /** What is going on in a worktree: the action running, the last failure, and its services. */
@@ -314,23 +339,13 @@ function details({ repo, row }: Placed, withShared: boolean) {
   const id = row.workspace.id
   const lines = serviceLines(repo, row, withShared)
   return [
-    row.busy === null ? null : (
-      <Text size="xs" tone="accent" key={`busy:${id}`}>
-        {BUSY_TEXT[row.busy.action]}
-        {row.busy.service === null ? '' : ` ${row.busy.service}`}, since <RelativeTime at={row.busy.since} />
-      </Text>
-    ),
-    row.lastError === null ? null : (
-      <Callout tone="danger" title={`${row.lastError.action} failed: ${row.lastError.code}`} key={`error:${id}`}>
-        <Text size="xs">{row.lastError.message}</Text>
-      </Callout>
-    ),
+    ...progress(id, row),
     row.stack === null ? (
       <Text muted size="xs" key={`services:${id}`}>
         Could not read this stack.
       </Text>
     ) : (
-      services(lines, { workspaceId: id, key: id, repoKey: repo.key }, withShared, row.busy !== null, row.stack.status === 'down' ? 'Not running.' : 'No services reported.')
+      services(lines, { target: { workspaceId: id }, key: id, repoKey: repo.key }, withShared, row.busy !== null, row.stack.status === 'down' ? 'Not running.' : 'No services reported.')
     )
   ]
 }
@@ -338,7 +353,7 @@ function details({ repo, row }: Placed, withShared: boolean) {
 const stoppedRow = (row: RowView) => rowDot(row) === 'neutral'
 
 /** A short note after a line's name, such as `starting` or `up failed`. */
-function note(row: RowView) {
+function note(row: Pick<RowView, 'stack' | 'busy' | 'lastError'>) {
   const text = rowNote(row)
   if (text === null) return null
   const failed = row.lastError !== null || row.stack === null
@@ -363,7 +378,7 @@ function focusedSection(placed: Placed) {
         {title(repo.label, nameOf(row), { stopped: stoppedRow(row), strong: true })}
         {note(row) === null ? null : fixed('note', note(row))}
       </Box>
-      {actions(row)}
+      {actions(id, { workspaceId: id }, row, true)}
       {details(placed, true)}
     </Stack>
   )
@@ -413,9 +428,54 @@ function rowEntry(placed: Placed) {
       {open ? (
         <Stack gap="xs" key={`open:${id}`}>
           <Row key={`bar:${id}`}>
-            {actions(row)}
+            {actions(id, { workspaceId: id }, row, true)}
           </Row>
           {details(placed, false)}
+        </Stack>
+      ) : null}
+    </Stack>
+  )
+}
+
+/** A muted tag after a line's name, such as `agent`. */
+function tag(text: string) {
+  return fixed(
+    'tag',
+    <Text size="xs" muted>
+      {text}
+    </Text>
+  )
+}
+
+/**
+ * A running stack whose worktree is not an Orca workspace: `<repo> · <name>`, an `agent` or
+ * `other` tag, a dot per service. It opens to Down, Restart, Logs and Attach (no Up), and its
+ * isolated services. Its commands name it by instance id; the worker finds its path.
+ */
+function unlistedEntry(repo: RepoView, item: UnlistedView) {
+  const key = `instance:${item.instanceId}`
+  const target: Target = { instanceId: item.instanceId }
+  const open = isOpen(key)
+  const lines = item.stack.services.filter((s) => s.tier === 'isolated').map((s): ServiceLine => ({ service: s, shared: false, placeholder: false }))
+  return (
+    <Stack gap="xs" key={`entry:${key}`}>
+      {line(
+        key,
+        `${repo.label} · ${item.name}`,
+        [
+          fixed('dot', dot(rowDot(item))),
+          title(repo.label, item.name, { stopped: false }),
+          tag(item.tag),
+          lines.length === 0 ? null : fixed('dots', <Text size="xs">{lines.map((l, i) => dot(serviceDot(l.service), String(i)))}</Text>),
+          note(item) === null ? null : fixed('note', note(item))
+        ],
+        open
+      )}
+      {open ? (
+        <Stack gap="xs" key={`open:${key}`}>
+          <Row key={`bar:${key}`}>{actions(key, target, item, false)}</Row>
+          {progress(key, item)}
+          {services(lines, { target, key, repoKey: repo.key }, false, item.busy !== null, 'No services reported.')}
         </Stack>
       ) : null}
     </Stack>
@@ -425,7 +485,7 @@ function rowEntry(placed: Placed) {
 /** A repo's running shared instance, `<repo> · shared`. Its commands run in one of the repo's worktrees. */
 function sharedEntry(repo: RepoView, instance: InstanceView) {
   const key = `shared:${repo.key}`
-  const owner: Owner = { workspaceId: repo.rows[0]?.workspace.id ?? '', key, repoKey: repo.key }
+  const owner: Owner = { target: { workspaceId: repo.rows[0]?.workspace.id ?? '' }, key, repoKey: repo.key }
   const open = isOpen(key)
   const lines = instance.services.map((s): ServiceLine => ({ service: s, shared: true, placeholder: false }))
   return (
@@ -450,7 +510,7 @@ function sharedEntry(repo: RepoView, instance: InstanceView) {
               tooltip="Open the shared instance's process-compose TUI"
               size="xs"
               variant="ghost"
-              onPress={() => openTerminal(owner.workspaceId, 'attach', { shared: true })}
+              onPress={() => openTerminal(owner.target, 'attach', { shared: true })}
             />
           </Row>
           {services(lines, owner, false, true, 'No services reported.')}
@@ -461,7 +521,9 @@ function sharedEntry(repo: RepoView, instance: InstanceView) {
 }
 
 function entry(e: ListEntry) {
-  return e.kind === 'row' ? rowEntry(e) : sharedEntry(e.repo, e.repo.shared as InstanceView)
+  if (e.kind === 'row') return rowEntry(e)
+  if (e.kind === 'unlisted') return unlistedEntry(e.repo, e.item)
+  return sharedEntry(e.repo, e.repo.shared as InstanceView)
 }
 
 /** Every stopped worktree that is not focused, in one dim line that opens to list them. */

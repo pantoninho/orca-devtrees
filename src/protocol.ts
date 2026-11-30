@@ -66,6 +66,22 @@ export interface RowView {
   lastError: ActionError | null
 }
 
+/**
+ * A running stack whose worktree is not an Orca workspace, such as a Claude Code subagent's
+ * worktree under `<repo>/.claude/worktrees/`. Listed only while it runs; it has no Up.
+ */
+export interface UnlistedView {
+  /** The devtrees instance id: what the panel sends back to act on it. */
+  instanceId: string
+  /** Its branch, else its worktree's folder name. */
+  name: string
+  /** `agent`: under `/.claude/worktrees/`; `other`: anywhere else. */
+  tag: 'agent' | 'other'
+  stack: InstanceView
+  busy: Busy | null
+  lastError: ActionError | null
+}
+
 /** The rows of one repository, keyed by its git common dir. */
 export interface RepoView {
   /** The git common dir; a worktree's own path when git could not name one. */
@@ -76,6 +92,11 @@ export interface RepoView {
   kind: 'ok' | 'error'
   message: string | null
   rows: RowView[]
+  /**
+   * Running stacks of this repo whose worktree is not an Orca workspace. Empty with a devtrees
+   * that does not report `worktreePath`.
+   */
+  unlisted: UnlistedView[]
   /** The repo's shared instance; null when it is not running or could not be read. */
   shared: InstanceView | null
 }
@@ -103,20 +124,24 @@ declare module 'orca' {
     /** Every row and its stack, read fresh. */
     'stack.get': { input: { refresh?: boolean }; output: StackView }
     /**
-     * Starts an action in the background in the given workspace's path; `stack.changed`
-     * reports its progress and result.
+     * Starts an action in the background; `stack.changed` reports its progress and result.
+     * Its target is exactly one of: `workspaceId`, an Orca workspace, run in its path; or
+     * `instanceId`, an unlisted stack (`UnlistedView`), run in the path the worker's last
+     * `devtrees ls` gave for it. An unlisted stack takes no `up`.
      */
     'stack.action': {
-      input: { workspaceId: string; action: StackAction; service?: string }
+      input: { workspaceId?: string; instanceId?: string; action: StackAction; service?: string }
       output: { started: boolean; reason: string | null }
     }
     /**
-     * Opens an Orca terminal in the given workspace running `devtrees attach` or
-     * `devtrees logs`: for the worktree's instance, or with `shared`, for its repo's shared one.
-     * `service` picks one service's logs; without it, logs are for every service.
+     * Opens an Orca terminal running `devtrees attach` or `devtrees logs`, for the target's
+     * instance, or with `shared` (workspaces only), for its repo's shared one. The target is
+     * `workspaceId` or `instanceId`, as for `stack.action`; an unlisted stack's terminal opens in
+     * its repo's main Orca workspace and `cd`s to its path first. `service` picks one service's
+     * logs; without it, logs are for every service.
      */
     'terminal.open': {
-      input: { workspaceId: string; what: TerminalKind; service?: string; shared?: boolean }
+      input: { workspaceId?: string; instanceId?: string; what: TerminalKind; service?: string; shared?: boolean }
       output: { started: boolean; reason: string | null }
     }
   }

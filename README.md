@@ -18,6 +18,13 @@ which runs a process-compose stack per git worktree without port collisions.
   - below, a flat list of the other stacks that run, with a dot per service, and each repo's
     running shared instance as `<repo> · shared` (Attach runs `devtrees attach --shared`).
     A line opens in place to show the same actions and services;
+  - in that list too, the stacks that run in a worktree that is not an Orca workspace, such as a
+    Claude Code subagent's under `<repo>/.claude/worktrees/`: `<repo> · <branch>` (or the
+    worktree's folder name when detached), a muted `agent` tag for a path under
+    `/.claude/worktrees/`, else `other`, and a dot per service. They open to Down, Restart, Logs
+    and Attach, and each service's Logs, Attach and Restart. They have no Up: once down, they
+    are no longer listed. They need a devtrees that reports each instance's `worktreePath`;
+    with an older one they are not shown;
   - every other stopped worktree folds into one muted "N stopped" line, which opens to list
     them, each with Up. Stopped stacks are muted everywhere: grey text, hollow dots.
   Logs and Attach open an Orca terminal in that line's worktree.
@@ -88,6 +95,13 @@ looks the id up in `workspace.list` again and runs devtrees in that workspace's 
 refuses the action if the workspace is gone, is not local, or has no `devtrees.yaml`. Rows
 have their own busy state, so a long `up` on one row does not hold up the others.
 
+A stack whose worktree is not an Orca workspace has no workspace id: its line carries the
+devtrees instance id instead. The worker takes the path from its own last `devtrees ls` read,
+never from the panel, and refuses an id it did not list, or a path that no longer exists.
+Its Logs and Attach terminals open in the repo's main checkout in Orca (else another worktree of
+the repo open in Orca), running `cd <path> && devtrees ...`: Orca's `--worktree path:` selects
+Orca workspaces only, so the stack's own path cannot hold a terminal.
+
 Focus is only used to highlight a row. Orca tells plugins the focused workspace's name, branch
 and terminal ids, but not its path, and two workspaces in different repos can share a name and
 a branch, such as `main` on `main`. The plugin looks for the focused row this way:
@@ -115,7 +129,8 @@ and prunes nothing. Run `devtrees prune` yourself in that case.
 
 `devtrees ls --services --json` lists every instance of a repo from any of its worktrees, so
 the worker runs it once per repo, in one of that repo's rows, and matches the instances to the
-rows by worktree id. It reads when the panel opens, on each focus change, after each action
+rows by `worktreePath` (both paths trimmed and resolved), else by worktree id. Every other
+instance that runs is listed as a stack outside Orca. It reads when the panel opens, on each focus change, after each action
 (only the action's repo), and on the refresh interval. The interval catches changes made in a
 terminal or by an agent; a repo with a running action is skipped until the action ends.
 Actions run in their own process group, so they finish even when Orca restarts the

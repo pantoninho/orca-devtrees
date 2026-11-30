@@ -16,9 +16,10 @@ export const fail = (code: string, message: string): Partial<RunResult> => ({
 })
 
 /** A running worktree instance, as `ls --services --json` lists it. */
-function worktreeInstance(path: string, port: number, dead: Set<string>) {
+function worktreeInstance(path: string, port: number, dead: Set<string>, place: { worktreePath: string; branch: string | null } | null) {
   return {
     id: idOf(path),
+    ...(place ?? {}),
     kind: 'worktree',
     status: 'running',
     ports: { WEB_PORT: port, CACHE_PORT: 60672 },
@@ -47,14 +48,16 @@ const SHARED_INSTANCE = {
 
 /**
  * `ls --services --json` of one repo, with these worktrees running (the first on port 38176,
- * the next on 38276, ...) and the shared instance.
+ * the next on 38276, ...) and the shared instance. With `branches`, each worktree instance also
+ * has `worktreePath` and `branch`, as devtrees reports them after devtrees#288.
  */
-export function lsRepo(paths: string[], extra: { dead?: string[] } = {}) {
+export function lsRepo(paths: string[], extra: { dead?: string[]; branches?: Map<string, string | null> } = {}) {
   const dead = new Set(extra.dead ?? [])
+  const place = (p: string) => (extra.branches === undefined ? null : { worktreePath: p, branch: extra.branches.get(p) ?? null })
   return {
     schema_version: '1',
     ls: {
-      instances: [SHARED_INSTANCE, ...paths.map((p, i) => worktreeInstance(p, 38176 + i * 100, dead))],
+      instances: [SHARED_INSTANCE, ...paths.map((p, i) => worktreeInstance(p, 38176 + i * 100, dead, place(p)))],
       shared_ports: {}
     }
   }
@@ -93,6 +96,11 @@ export class FakeRunner implements Runner {
    * running instances of every worktree of the cwd's repo (same common dir), and none of others.
    */
   running: string[] = []
+  /**
+   * With a map, `ls` reports each worktree instance's `worktreePath` and `branch` (null when the
+   * map has none), as a devtrees with devtrees#288 does. Without, it reports neither, as 0.6.0.
+   */
+  branches: Map<string, string | null> | null = null
   /** Replies to commands still running, released by `release()`. */
   private held: (() => void)[] = []
   hold = false
@@ -136,7 +144,8 @@ export class FakeRunner implements Runner {
       const repo = this.commonDirs.get(call.cwd)
       if (repo === undefined) return { code: 1, stderr: 'devtrees: not a git repository\n' }
       const paths = this.running.filter((p) => this.commonDirs.get(p) === repo)
-      return { code: 0, stdout: `${JSON.stringify(paths.length === 0 ? lsEmpty : lsRepo(paths))}\n` }
+      const doc = paths.length === 0 ? lsEmpty : lsRepo(paths, { branches: this.branches ?? undefined })
+      return { code: 0, stdout: `${JSON.stringify(doc)}\n` }
     }
     return null
   }

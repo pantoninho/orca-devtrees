@@ -1,6 +1,6 @@
 // What the panel shows, as pure functions of the view: status dots, the order of rows, and short
 // port labels. Kept apart from src/panel.tsx so tests read them without drawing.
-import type { InstanceView, PortView, RepoView, RowView, ServiceView, StackView } from './protocol'
+import type { InstanceView, PortView, RepoView, RowView, ServiceView, StackView, UnlistedView } from './protocol'
 
 /** A status dot's color: green, amber, red or grey. */
 export type Dot = 'success' | 'warning' | 'danger' | 'neutral'
@@ -19,8 +19,11 @@ export function serviceDot(service: ServiceView): Dot {
   return 'success'
 }
 
-/** A worktree row's dot, from its action, last error and stack. */
-export function rowDot(row: RowView): Dot {
+/** What a line's dot and note read: a worktree row, or an unlisted stack. */
+type Line = Pick<RowView, 'stack' | 'busy' | 'lastError'>
+
+/** A line's dot, from its action, last error and stack. */
+export function rowDot(row: Line): Dot {
   if (row.busy !== null) return 'warning'
   if (row.lastError !== null || row.stack === null) return 'danger'
   return instanceDot(row.stack)
@@ -39,7 +42,7 @@ const BUSY_WORD = { up: 'starting', down: 'stopping', restart: 'restarting', 're
  * The few words a collapsed row adds after its name, or null when the dot says it all: what it
  * is doing, what failed, how many services are dead, or that the instance does not answer.
  */
-export function rowNote(row: RowView): string | null {
+export function rowNote(row: Line): string | null {
   if (row.busy !== null) return BUSY_WORD[row.busy.action]
   if (row.lastError !== null) return `${row.lastError.action} failed`
   if (row.stack === null) return 'unreadable'
@@ -69,13 +72,16 @@ export interface Placed {
 }
 
 /** One line of the list below the focused worktree. */
-export type ListEntry = ({ kind: 'row' } & Placed) | { kind: 'shared'; repo: RepoView }
+export type ListEntry =
+  | ({ kind: 'row' } & Placed)
+  | { kind: 'unlisted'; repo: RepoView; item: UnlistedView }
+  | { kind: 'shared'; repo: RepoView }
 
 /**
  * The panel's three parts: the focused worktree, only when focus is known; the other stacks that
- * run (or are busy, failed or unreadable), each repo's rows followed by its running shared
- * instance; and the stopped rows, folded into one line. The focused repo's shared instance is
- * not listed: the focused worktree already shows its services.
+ * run (or are busy, failed or unreadable), each repo's rows, then its unlisted stacks (never
+ * focused), then its running shared instance; and the stopped rows, folded into one line. The
+ * focused repo's shared instance is not listed: the focused worktree already shows its services.
  */
 export function layoutOf(v: StackView): { focused: Placed | null; running: ListEntry[]; stopped: Placed[] } {
   const focusedId = v.focusUnknown ? null : v.focusedId
@@ -88,6 +94,7 @@ export function layoutOf(v: StackView): { focused: Placed | null; running: ListE
       else if (isFolded(row, focusedId)) stopped.push({ repo, row })
       else running.push({ kind: 'row', repo, row })
     }
+    for (const item of repo.unlisted) running.push({ kind: 'unlisted', repo, item })
     if (repo.shared !== null && repo.shared.status !== 'down' && focused?.repo !== repo) running.push({ kind: 'shared', repo })
   }
   return { focused, running, stopped }

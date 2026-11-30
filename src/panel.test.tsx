@@ -1,7 +1,7 @@
 // The panel over a stand-in worker: what each plugin.request answers.
 import { afterEach, assert, mockHost, mount, test, type TestPanel, type TreeSnapshot } from 'orca/testing'
 import * as panel from './panel'
-import type { InstanceView, RepoView, RowView, StackView } from './protocol'
+import type { InstanceView, RepoView, RowView, StackView, UnlistedView } from './protocol'
 
 const MAIN = 'identity:wt2:local:1'
 const IDLE = 'identity:wt2:local:2'
@@ -40,7 +40,8 @@ const fixture: RepoView = {
   kind: 'ok',
   message: null,
   shared: sharedOf('cache', 50000),
-  rows: [rowOf(MAIN, 'main', '/w/devtrees-fixture', running('main-11111111', 41230)), rowOf(IDLE, 'idle', '/w/wt/idle', down('idle-22222222'))]
+  rows: [rowOf(MAIN, 'main', '/w/devtrees-fixture', running('main-11111111', 41230)), rowOf(IDLE, 'idle', '/w/wt/idle', down('idle-22222222'))],
+  unlisted: []
 }
 const demo: RepoView = {
   key: DEMO,
@@ -52,7 +53,8 @@ const demo: RepoView = {
     rowOf(FEAT, 'feat-x', '/w/demo/feat-x', running('feat-x-33333333', 42230), 'feat/x'),
     rowOf(FIX, 'fix-y', '/w/demo/fix-y', running('fix-y-44444444', 42330)),
     rowOf(OLD, 'old', '/w/demo/old', down('old-55555555'))
-  ]
+  ],
+  unlisted: []
 }
 // devtrees-fixture's main is focused and up; demo-app runs two worktrees and its shared instance.
 const base: StackView = { kind: 'ok', repos: [fixture, demo], focusedId: MAIN, focusUnknown: false, executable: 'devtrees' }
@@ -313,4 +315,80 @@ test('the worker not answering', async () => {
     })
   })
   assert.match(view.summary().join('\n'), /No answer from the worker/)
+})
+
+// Stacks whose worktree is not an Orca workspace.
+
+const AGENT_ID = 'agent-a1b2-66666666'
+const SPIKE_ID = 'spike-77777777'
+const unlisted = (instanceId: string, name: string, tag: UnlistedView['tag'], change: Partial<UnlistedView> = {}): UnlistedView => ({
+  instanceId,
+  name,
+  tag,
+  stack: running(instanceId, 43000),
+  busy: null,
+  lastError: null,
+  ...change
+})
+const withUnlisted: StackView = {
+  ...base,
+  repos: [{ ...fixture, unlisted: [unlisted(AGENT_ID, 'worktree-agent-a1b2', 'agent')] }, { ...demo, unlisted: [unlisted(SPIKE_ID, 'spike', 'other')] }]
+}
+
+test('unlisted stacks are lines of the running list, tagged agent or other, never focused', async () => {
+  view = await mount(panel, { host: host(withUnlisted) })
+  const agent = `instance:${AGENT_ID}`
+  const spike = `instance:${SPIKE_ID}`
+  assert.deepEqual(drawn(view), [MAIN, agent, FEAT, FIX, spike, `shared:${DEMO}`, 'stopped'])
+  assert.match(lineOf(view, agent) ?? '', /^● devtrees-fixture · worktree-agent-a1b2 agent ● ●$/)
+  assert.match(lineOf(view, spike) ?? '', /^● demo-app · spike other ● ●$/)
+  // Closed until pressed; open, it has Down, Restart, Logs and Attach, but no Up.
+  assert.equal(view.find({ testId: `down:${agent}` }), null)
+  await view.press({ testId: `row:${agent}` })
+  for (const id of [`down:${agent}`, `restart:${agent}`, `logs:${agent}`, `attach:${agent}`]) assert.equal(view.find({ testId: id })?.disabled, false)
+  assert.equal(view.find({ testId: `up:${agent}` }), null)
+  assert.ok(view.find({ testId: `service:${agent}:web` }))
+  assert.deepEqual(view.errors, [])
+})
+
+test('an unlisted stack sends its instance id, never a workspace id or path', async () => {
+  const actions: unknown[] = []
+  const opens: unknown[] = []
+  view = await mount(panel, { host: host(withUnlisted, actions, opens) })
+  const agent = `instance:${AGENT_ID}`
+  await view.press({ testId: `row:${agent}` })
+  await view.press({ testId: `down:${agent}` })
+  await view.press({ testId: `restart:${agent}` })
+  await view.press({ testId: `restart:${agent}:web` })
+  await view.press({ testId: `logs:${agent}` })
+  await view.press({ testId: `attach:${agent}` })
+  await view.press({ testId: `logs:${agent}:web` })
+  await view.press({ testId: `attach:${agent}:web` })
+  assert.deepEqual(actions, [
+    { instanceId: AGENT_ID, action: 'down' },
+    { instanceId: AGENT_ID, action: 'restart' },
+    { instanceId: AGENT_ID, action: 'restart-service', service: 'web' }
+  ])
+  assert.deepEqual(opens, [
+    { instanceId: AGENT_ID, what: 'logs' },
+    { instanceId: AGENT_ID, what: 'attach' },
+    { instanceId: AGENT_ID, what: 'logs', service: 'web', shared: false },
+    { instanceId: AGENT_ID, what: 'attach', shared: false }
+  ])
+})
+
+test('a busy or failed unlisted stack says so on its line', async () => {
+  view = await mount(panel, { host: host(withUnlisted) })
+  const agent = `instance:${AGENT_ID}`
+  const change = (c: Partial<UnlistedView>): StackView => ({
+    ...withUnlisted,
+    repos: withUnlisted.repos.map((r, i) => (i === 0 ? { ...r, unlisted: [unlisted(AGENT_ID, 'worktree-agent-a1b2', 'agent', c)] } : r))
+  })
+  await view.post('stack.changed', change({ busy: { action: 'down', service: null, since: 0 } }))
+  assert.match(lineOf(view, agent) ?? '', /stopping/)
+  await view.press({ testId: `row:${agent}` })
+  assert.equal(view.find({ testId: `down:${agent}` })?.disabled, true)
+  await view.post('stack.changed', change({ lastError: { action: 'down', code: 'DOWN_TIMEOUT', message: 'stuck', at: 0 } }))
+  assert.match(lineOf(view, agent) ?? '', /down failed/)
+  assert.match(view.summary().join('\n'), /DOWN_TIMEOUT/)
 })
